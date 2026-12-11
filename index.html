@@ -402,6 +402,7 @@
                 void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
             `;
 
+            const touch = matchMedia('(pointer: coarse)').matches;
             // Sunrise from 400 km over the night side. Earth is a sphere and
             // the air around it is ray marched with Rayleigh and Mie single
             // scattering, so the limb colours, the twilight on the ground,
@@ -571,7 +572,9 @@
                     // Small, vertically developed clouds cast long shadows across
                     // the water. Sample the same field from cloud base to top.
                     const float FIELD_SCALE = 6360.0 / 512.0;
-                    const int CLOUD_STEPS = 20;
+                    // On coarse pointers, use a softer mip level and jitter
+                    // to hide the gaps between fewer samples.
+                    const int CLOUD_STEPS = ${touch ? 20 : 36};
                     vec2 field = n.xz * FIELD_SCALE;
                     vec2 lightPath = (shadowPoint.xz - n.xz) * FIELD_SCALE;
                     const float LOW_CLOUD_HEIGHT = 0.35;
@@ -588,10 +591,10 @@
                     float cover = 0.0;
                     float lowSun = 1.0 - smoothstep(0.25, 0.65, uSun.y);
                     if (uSun.y > -0.35 && lowSun > 0.0) {
-                        float jitter = hash(frag);
+                        float jitter = ${touch ? 'hash(frag)' : '0.5'};
                         for (int i = 0; i < CLOUD_STEPS; i++) {
                             float h = (float(i) + jitter) / float(CLOUD_STEPS);
-                            float density = texture2D(uCumulus, field + lightPath * h, 0.45).r;
+                            float density = texture2D(uCumulus, field + lightPath * h, ${touch ? 1.65 : 1.35}).r;
                             // Only the densest parts reach the top of the layer.
                             cover += smoothstep(0.59, 0.80, density - 0.14 * h);
                         }
@@ -676,6 +679,12 @@
                         // Keep the unlit sea and cloud banks just visible at night.
                         float night = 1.0 - smoothstep(-0.1, 0.1, ndl);
                         surface += vec3(0.00035, 0.00065, 0.0029) * (1.0 + cloud + 0.6 * (1.0 - ocean)) * night;
+                        // Fade the ambient glow before direct sunlight reaches the coast.
+                        float rim = 1.0 - smoothstep(0.0, 0.58, -dot(n, rd));
+                        vec3 fill = vec3(0.00075, 0.0021, 0.0054) * (0.66 + 0.6 * rim)
+                            + vec3(0.010, 0.013, 0.021) * cloud
+                            + vec3(0.0027, 0.0026, 0.0022) * (1.0 - ocean);
+                        surface += fill * (1.0 - smoothstep(-0.14, -0.015, ndl));
                         vec3 lamp = mix(vec3(1.0, 0.42, 0.10), vec3(1.0, 0.82, 0.54), lights);
                         surface += lamp * pow(lights, 1.65) * 2.5 * uTextures * (1.0 - cloud) * night;
                         col += surface * trans;
@@ -971,7 +980,6 @@
             // toolbar's worth. On touch screens the framing holds through
             // that, so the planet stays put and the extra height shows more
             // ground. Anything bigger reframes.
-            const touch = matchMedia('(pointer: coarse)').matches;
             let viewWidth = 0;
             let viewHeight = 0;
 
