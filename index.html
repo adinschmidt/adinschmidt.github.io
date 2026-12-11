@@ -412,7 +412,9 @@
             // Earth radii.
             // Surface colour, clouds, and the ocean mask come from textures
             // once they load; until then the ground is a flat dark albedo.
+            const explicitLod = gl.getExtension('EXT_shader_texture_lod');
             const fragment = `
+                ${explicitLod ? '#extension GL_EXT_shader_texture_lod : enable' : ''}
                 precision highp float;
                 uniform vec2 uRes;
                 uniform float uShift;
@@ -520,6 +522,10 @@
                     return (uv - uCrop.xy) / uCrop.zw;
                 }
 
+                float cloudDensity(vec2 uv, float level) {
+                    ${explicitLod ? 'return texture2DLodEXT(uCumulus, uv, level).r;' : 'return texture2D(uCumulus, uv, 1.35).r;'}
+                }
+
                 float cloudOpacity(vec2 uv) {
                     float density = texture2D(uClouds, uv, 0.55).r;
                     return smoothstep(0.055, 0.56, density) * uTextures;
@@ -572,8 +578,6 @@
                     // Small, vertically developed clouds cast long shadows across
                     // the water. Sample the same field from cloud base to top.
                     const float FIELD_SCALE = 6360.0 / 512.0;
-                    // On coarse pointers, use a softer mip level and jitter
-                    // to hide the gaps between fewer samples.
                     const int CLOUD_STEPS = ${touch ? 20 : 36};
                     vec2 field = n.xz * FIELD_SCALE;
                     vec2 lightPath = (shadowPoint.xz - n.xz) * FIELD_SCALE;
@@ -591,14 +595,20 @@
                     float cover = 0.0;
                     float lowSun = 1.0 - smoothstep(0.25, 0.65, uSun.y);
                     if (uSun.y > -0.35 && lowSun > 0.0) {
-                        float jitter = ${touch ? 'hash(frag)' : '0.5'};
+                        vec2 axis = normalize(uSun.xz);
+                        float reach = max(dot(lightPath, axis), 0.0001);
+                        float spacing = clamp(0.020 / max(uSun.y + 0.19, 0.10), 0.06, 0.18) / float(CLOUD_STEPS - 1);
+                        // Align samples across adjacent rays. Starting each ray
+                        // at the water instead leaves stripes in the reflection.
+                        float offset = 1.0 - fract(dot(field, axis) / spacing);
                         for (int i = 0; i < CLOUD_STEPS; i++) {
-                            float h = (float(i) + jitter) / float(CLOUD_STEPS);
-                            float density = texture2D(uCumulus, field + lightPath * h, ${touch ? 1.65 : 1.35}).r;
-                            // Only the densest parts reach the top of the layer.
-                            cover += smoothstep(0.59, 0.80, density - 0.14 * h);
+                            float dist = (float(i) + offset) * spacing;
+                            float h = dist / reach;
+                            float density = cloudDensity(field + axis * dist, 1.7);
+                            float weight = smoothstep(0.0, 1.0, dist / spacing) * clamp((reach - dist) / spacing, 0.0, 1.0);
+                            cover += smoothstep(0.59, 0.80, density - 0.14 * h) * weight;
                         }
-                        cover = 1.0 - exp(-1.6 * cover);
+                        cover = 1.0 - exp(-1.6 * cover * spacing * float(CLOUD_STEPS) / reach);
                     }
 
                     vec3 col = vec3(0.0);
@@ -611,24 +621,40 @@
                         vec3 depth = vec3(0.0);
                         vec3 sumR = vec3(0.0);
                         vec3 sumM = vec3(0.0);
+                        vec3 twilight = vec3(0.0);
+                        float mu = dot(rd, uSun);
+                        float twilightWindow = smoothstep(-0.41, -0.35, uSun.y) * (1.0 - smoothstep(0.28, 0.43, uSun.y));
+                        float chordSquared = max(0.0, 2.0 - 2.0 * mu);
                         for (int i = 0; i < STEPS; i++) {
                             vec3 s = ro + rd * (t0 + seg * (float(i) + 0.5));
                             vec3 dens = density(length(s) - RE) * seg;
                             depth += dens * 0.5;
                             float vis = sunVisible(s);
                             if (vis > 0.0) {
-                                vec3 att = exp(-extinction(depth + opticalDepth(s, uSun))) * vis;
+                                vec3 path = extinction(depth + opticalDepth(s, uSun));
+                                vec3 att = exp(-path) * vis;
+                                // High haze stays sunlit after the surface falls into shadow.
+                                if (twilightWindow > 0.0 && dot(s, uSun) < 0.15) {
+                                    float height = (length(s) - RE) * 6360.0;
+                                    float grazing = 1.0 - smoothstep(0.015, 0.15, dot(s, uSun));
+                                    float layer = exp(-abs(height - 17.0) / 6.0);
+                                    float hazeDensity = cloudDensity(s.xz * 1.8, 3.3);
+                                    layer *= 0.54 + 0.96 * smoothstep(0.24, 0.76, hazeDensity);
+                                    twilight += layer * grazing * att * seg;
+                                }
                                 sumR += dens.x * att;
                                 sumM += dens.y * att;
                             }
                             depth += dens * 0.5;
                         }
-                        float mu = dot(rd, uSun);
                         float g2 = G * G;
                         float phaseR = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
                         float phaseM = 3.0 / (8.0 * PI) * ((1.0 - g2) * (1.0 + mu * mu))
                             / ((2.0 + g2) * pow(1.0 + g2 - 2.0 * G * mu, 1.5));
                         col = SUN * (sumR * BETA_R * phaseR + sumM * BETA_M * phaseM);
+                        float forwardGlow = pow(1.0 + chordSquared * 52.0, -1.5);
+                        vec3 hazeTint = mix(vec3(1.0, 0.25, 0.42), vec3(1.0, 0.37, 0.09), smoothstep(-0.2, 0.7, mu));
+                        col += twilightWindow * twilight * hazeTint * (32.0 + 175.0 * forwardGlow);
                         trans = exp(-extinction(depth));
                     }
 
@@ -726,6 +752,27 @@
                     float glare = 0.00005 / (away * away + 0.00005) + exp(-away * 6.0) * 0.004;
                     col += sunSeen * glare * vec3(1.0, 0.93, 0.84) * (dot(rd, uSun) > 0.0 ? 1.0 : 0.0);
 
+                    // Project the flare onto the camera plane so it stays horizontal.
+                    float altitude = uSun.y + sqrt(1.0 - RE * RE / dot(ro, ro));
+                    float crest = smoothstep(-0.024, 0.006, altitude) * (1.0 - smoothstep(0.008, 0.105, altitude));
+                    if (crest > 0.0 && dot(rd, uSun) > 0.0) {
+                        vec2 center = vec2(dot(uSun, uCamRight), dot(uSun, uCamUp)) / max(0.01, dot(uSun, uCamForward));
+                        vec2 delta = p * 2.0 * uTanHalf - center;
+                        float x = abs(delta.x), y = abs(delta.y);
+                        float streak = exp(-x * 3.8 - y * 880.0) + 0.19 * exp(-x * 4.3 - y * 145.0)
+                                     + 0.047 * exp(-x * 6.0 - abs(y - 0.006) * 680.0);
+                        float core = exp(-away * 31.0);
+
+                        float ghost1 = length(delta + 1.23 * center);
+                        float ghost2 = length(delta + 1.56 * center);
+                        float ghosts = 0.015 * exp(-abs(ghost1 - 0.026) * 260.0)
+                                     + 0.005 * (1.0 - smoothstep(0.024, 0.033, ghost1))
+                                     + 0.007 * exp(-abs(ghost2 - 0.049) * 120.0);
+                        float visible = smoothstep(-0.007, 0.005, altitude);
+                        col += crest * (vec3(1.0, 0.53, 0.26) * 0.14 * exp(-away * 16.0)
+                            + visible * (vec3(0.09, 0.39, 1.0) * (1.3 * streak + ghosts)
+                            + vec3(0.38, 0.67, 1.0) * core * 0.55));
+                    }
                     col = pow(filmic(col * uExposure), vec3(1.0 / 2.2));
 
                     // Stars are fixed to the sky, which turns about the third
