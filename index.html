@@ -387,7 +387,7 @@
                 <a href="assets/resume.pdf">Résumé (PDF)</a>
                 <span class="copy">© 2026 Adin Schmidt</span>
             </div>
-            <p class="credit">Earth textures by <a href="https://www.solarsystemscope.com/textures/" rel="noopener">Solar System Scope</a>, licensed <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener">CC BY 4.0</a>.</p>
+            <p class="credit">Night lights from <a href="https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/" rel="noopener">NASA Black Marble 2016</a>. Other Earth textures by <a href="https://www.solarsystemscope.com/textures/" rel="noopener">Solar System Scope</a>, licensed <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener">CC BY 4.0</a>.</p>
         </footer>
     </div>
 
@@ -431,6 +431,7 @@
                 uniform sampler2D uClouds;
                 uniform sampler2D uOcean;
                 uniform sampler2D uLights;
+                uniform sampler2D uCumulus;
                 uniform float uTextures;
                 uniform vec4 uCrop;
                 uniform float uDark;
@@ -512,6 +513,17 @@
                     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
                 }
 
+                vec2 earthUV(vec3 direction) {
+                    vec3 geo = uEarth * direction;
+                    vec2 uv = vec2(atan(-geo.z, geo.x) / (2.0 * PI) + 0.5, acos(clamp(geo.y, -1.0, 1.0)) / PI);
+                    return (uv - uCrop.xy) / uCrop.zw;
+                }
+
+                float cloudOpacity(vec2 uv) {
+                    float density = texture2D(uClouds, uv, 0.55).r;
+                    return smoothstep(0.055, 0.56, density) * uTextures;
+                }
+
                 void main() {
                     vec2 frag = gl_FragCoord.xy;
                     // uRes is the view the camera is framed for and uShift is
@@ -529,13 +541,62 @@
                     // stay continuous across the limb; sky pixels ignore them
                     vec3 q = ro + rd * (ground ? tEarth.x : max(-dot(ro, rd), 0.0));
                     vec3 n = normalize(q);
-                    vec3 geo = uEarth * n;
-                    vec2 uv = vec2(atan(-geo.z, geo.x) / (2.0 * PI) + 0.5, acos(clamp(geo.y, -1.0, 1.0)) / PI);
-                    uv = (uv - uCrop.xy) / uCrop.zw;
+                    vec2 uv = earthUV(n);
                     vec3 dayTex = texture2D(uDay, uv).rgb;
-                    float cloudTex = texture2D(uClouds, uv).r;
-                    float oceanTex = texture2D(uOcean, uv).r;
-                    vec3 lightsTex = texture2D(uLights, uv).rgb;
+                    float ocean = mix(1.0, texture2D(uOcean, uv).r, uTextures);
+                    float lights = texture2D(uLights, uv).r;
+
+                    // Trace the view and sunlight back to the same cloud layer.
+                    // At low sun the two points can be hundreds of km apart.
+                    float ndl = dot(n, uSun);
+                    float radius = RE + CLOUD_TOP;
+                    vec3 cloudPoint = ground ? ro + rd * sphere(ro, rd, radius).x : n * radius;
+                    vec2 cloudUV = earthUV(cloudPoint / radius);
+                    float cloud = texture2D(uClouds, cloudUV).r * uTextures;
+                    float elevation = max(ndl, 0.0);
+                    float toCloud = sqrt(elevation * elevation + radius * radius - RE * RE) - elevation;
+                    vec3 shadowPoint = normalize(n + uSun * toCloud);
+                    vec2 shadowUV = earthUV(shadowPoint);
+                    float shade = cloudOpacity(shadowUV);
+
+                    // Below the clouds, each point along the view sees the sun
+                    // through a different gap. Average the shadows in the haze.
+                    const int SHAFT_STEPS = 8;
+                    float shafts = 0.0;
+                    for (int i = 0; i < SHAFT_STEPS; i++) {
+                        float t = (float(i) + 0.5) / float(SHAFT_STEPS);
+                        shafts += cloudOpacity(mix(shadowUV, cloudUV, t)) / float(SHAFT_STEPS);
+                    }
+
+                    // Small, vertically developed clouds cast long shadows across
+                    // the water. Sample the same field from cloud base to top.
+                    const float FIELD_SCALE = 6360.0 / 512.0;
+                    const int CLOUD_STEPS = 20;
+                    vec2 field = n.xz * FIELD_SCALE;
+                    vec2 lightPath = (shadowPoint.xz - n.xz) * FIELD_SCALE;
+                    const float LOW_CLOUD_HEIGHT = 0.35;
+                    vec3 lowPoint = mix(n, cloudPoint / radius, LOW_CLOUD_HEIGHT);
+                    float puffs = texture2D(uCumulus, lowPoint.xz * FIELD_SCALE).r;
+                    float detail = texture2D(uCumulus, cloudPoint.xz * FIELD_SCALE * 0.65).r;
+                    float highSun = smoothstep(0.10, 0.70, ndl);
+                    float shortShadow = texture2D(uCumulus, field + lightPath * LOW_CLOUD_HEIGHT, 1.0).r;
+                    // Break up the coarse edges of the satellite cloud mask.
+                    cloud = clamp(cloud + highSun * cloud * (1.0 - cloud) * (detail - 0.5) * 2.8, 0.0, 1.0);
+
+                    // At high sun a single sample under each cloud replaces
+                    // the long path through the layer.
+                    float cover = 0.0;
+                    float lowSun = 1.0 - smoothstep(0.25, 0.65, uSun.y);
+                    if (uSun.y > -0.35 && lowSun > 0.0) {
+                        float jitter = hash(frag);
+                        for (int i = 0; i < CLOUD_STEPS; i++) {
+                            float h = (float(i) + jitter) / float(CLOUD_STEPS);
+                            float density = texture2D(uCumulus, field + lightPath * h, 0.45).r;
+                            // Only the densest parts reach the top of the layer.
+                            cover += smoothstep(0.59, 0.80, density - 0.14 * h);
+                        }
+                        cover = 1.0 - exp(-1.6 * cover);
+                    }
 
                     vec3 col = vec3(0.0);
                     vec3 trans = vec3(1.0);
@@ -569,38 +630,54 @@
                     }
 
                     if (ground) {
-                        float ndl = dot(n, uSun);
+                        float daylight = smoothstep(0.0, 0.07, ndl);
+                        float haze = daylight * smoothstep(0.0, 0.22, -dot(n, rd));
+                        float hazeShadow = shafts * haze * (1.0 - cloud);
+                        col *= (1.0 - mix(0.82, 0.26, highSun) * hazeShadow) * (1.0 - 0.35 * haze);
+                        float foreground = daylight * smoothstep(0.03, 0.32, -dot(n, rd));
+                        float water = foreground * ocean * uTextures;
+                        float longShadow = water * lowSun * cover;
+                        float overhead = water * highSun;
+                        float underCloud = smoothstep(0.53, 0.88, shortShadow) * overhead;
+                        col *= 1.0 - foreground * lowSun * 0.45;
+                        col *= 1.0 - 0.24 * overhead - 0.30 * underCloud;
                         vec3 albedo = mix(vec3(0.045, 0.07, 0.1), pow(dayTex, vec3(2.2)) * 0.8, uTextures);
-                        float cloud = cloudTex * uTextures;
-                        float ocean = mix(1.0, oceanTex, uTextures) * (1.0 - cloud);
 
                         vec3 sunGround = sunlightAt(q);
                         vec3 lit = albedo * max(ndl, 0.0);
-                        // Sun glint: a tight highlight on open water, brighter
-                        // at grazing angles where water turns mirror-like
+                        lit *= 1.0 - highSun * mix(0.32, 0.12, ocean);
+                        // Clouds block the direct reflection more strongly than
+                        // the diffuse sky light scattered above the water.
                         vec3 halfway = normalize(uSun - rd);
                         float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(n, -rd), 0.0), 5.0);
                         // As the sun gets low, waves shadow each other, so the
                         // glint fades out toward the terminator. This is the
-                        // Smith term for waves as rough as the 300 exponent
-                        // (Beckmann slope 0.081, Walter et al. 2007 fit).
-                        float a = max(ndl, 0.0) / (0.081 * sqrt(max(1.0 - ndl * ndl, 1e-6)));
+                        // Smith term for waves as rough as the 160 exponent
+                        // (Beckmann slope 0.111, Walter et al. 2007 fit).
+                        float a = max(ndl, 0.0) / (0.111 * sqrt(max(1.0 - ndl * ndl, 1e-6)));
                         float shadow = a < 1.6 ? (3.535 * a + 2.181 * a * a) / (1.0 + 2.276 * a + 2.577 * a * a) : 1.0;
-                        lit += vec3(1.0) * pow(max(dot(n, halfway), 0.0), 300.0) * 40.0 * fresnel * shadow * ocean;
-                        lit *= sunGround;
+                        float glint = pow(max(dot(n, halfway), 0.0), 160.0);
+                        col *= 1.0 - longShadow * (0.24 + 0.53 * sqrt(glint));
+                        lit *= 1.0 - 0.53 * longShadow - 0.46 * underCloud;
+                        lit += vec3(1.0, 0.78, 0.43) * glint * 10.0 * fresnel * shadow * ocean * (1.0 - longShadow);
+                        lit *= sunGround * (1.0 - mix(0.97, 0.52, highSun) * shade);
 
                         // Cloud tops sit 10 km up, so they catch the sun a
                         // little before the ground below them does
-                        vec3 sunCloud = sunlightAt(n * (RE + CLOUD_TOP));
-                        vec3 cloudLit = vec3(0.9) * sunCloud * max(ndl + 0.056, 0.0) / 1.056;
+                        vec3 sunCloud = sunlightAt(cloudPoint);
+                        vec3 cloudLit = vec3(0.9) * sunCloud * max(dot(cloudPoint / radius, uSun) + 0.056, 0.0) / 1.056;
 
+                        float lowCloud = smoothstep(0.57, 0.94, puffs) * water;
+                        lit = mix(lit, cloudLit * mix(0.38, 0.10 + 0.16 * puffs, highSun), lowCloud);
+                        cloudLit *= 1.0 - 0.52 * highSun * (1.0 - detail);
                         vec3 surface = mix(lit, cloudLit, cloud) * SUN / PI;
                         // Skylight keeps the twilight side from going flat black
                         surface += mix(albedo, vec3(0.9), cloud) * SUN * 0.012 * vec3(0.4, 0.6, 1.0) * smoothstep(-0.1, 0.25, ndl);
-                        // City lights come on as the sun sets, dimmed where
-                        // cloud covers them
-                        surface += pow(lightsTex, vec3(2.2)) * 1.5 * uTextures * (1.0 - cloud)
-                            * (1.0 - smoothstep(-0.1, 0.1, ndl));
+                        // Keep the unlit sea and cloud banks just visible at night.
+                        float night = 1.0 - smoothstep(-0.1, 0.1, ndl);
+                        surface += vec3(0.00035, 0.00065, 0.0029) * (1.0 + cloud + 0.6 * (1.0 - ocean)) * night;
+                        vec3 lamp = mix(vec3(1.0, 0.42, 0.10), vec3(1.0, 0.82, 0.54), lights);
+                        surface += lamp * pow(lights, 1.65) * 2.5 * uTextures * (1.0 - cloud) * night;
                         col += surface * trans;
                     } else {
                         // Airglow: a thin green shell near 95 km, seen edge on
@@ -786,7 +863,7 @@
                 // brighter reading then.
                 const night = Math.max(dark, 1 - smoothstep(-6 * DEG, 4 * DEG, near));
                 const day = smoothstep(2 * DEG, 20 * DEG, near);
-                gl.uniform1f(u.exposure, (1.2 + night * 0.8) * (1 - 0.4 * day));
+                gl.uniform1f(u.exposure, (1.2 + night * 0.8) * (1 - 0.6 * day));
                 gl.uniform1f(u.dark, dark);
 
                 // The stars only give way while the sun itself is in frame
@@ -825,14 +902,14 @@
             }
             gl.uniformMatrix3fv(u.earth, false, earthFrame(31, -22, 85));
             // The textures only cover the ground this camera can see, cut at
-            // full resolution from Solar System Scope's 8K maps: pixels
+            // the same bounds as the Solar System Scope 8K maps, pixels
             // x 3677-4189, y 856-1880, which is 18.4°W to 4.1°E and 52.4°N to
             // 7.4°N. Moving the camera means cutting them again.
             gl.uniform4f(u.crop, 3677 / 8192, 856 / 4096, 512 / 8192, 1024 / 4096);
             gl.uniform1f(u.textures, 0);
 
             const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic');
-            function loadTexture(unit, name, src) {
+            function loadTexture(unit, name, src, format = gl.RGB, wrap = gl.CLAMP_TO_EDGE) {
                 const texture = gl.createTexture();
                 gl.activeTexture(gl.TEXTURE0 + unit);
                 gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -845,11 +922,11 @@
                     image.onload = () => {
                         gl.activeTexture(gl.TEXTURE0 + unit);
                         gl.bindTexture(gl.TEXTURE_2D, texture);
-                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
+                        gl.texImage2D(gl.TEXTURE_2D, 0, format, format, gl.UNSIGNED_BYTE, image);
                         gl.generateMipmap(gl.TEXTURE_2D);
                         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-                        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-                        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+                        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
                         if (anisotropy) {
                             const max = gl.getParameter(anisotropy.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
                             gl.texParameterf(gl.TEXTURE_2D, anisotropy.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, max));
@@ -861,13 +938,14 @@
                 });
             }
 
-            // The night side needs no textures, so they load after the first frame
+            // Draw the sky while the surface textures load.
             function loadEarth() {
                 Promise.all([
                     loadTexture(0, 'uDay', 'assets/earth-day.jpg'),
                     loadTexture(1, 'uClouds', 'assets/earth-clouds.jpg'),
                     loadTexture(2, 'uOcean', 'assets/earth-ocean.jpg'),
-                    loadTexture(3, 'uLights', 'assets/earth-night.jpg'),
+                    loadTexture(3, 'uLights', 'assets/earth-night.jpg', gl.LUMINANCE),
+                    loadTexture(4, 'uCumulus', 'assets/cumulus.webp', gl.LUMINANCE, gl.REPEAT),
                 ]).then(() => {
                     gl.uniform1f(u.textures, 1);
                     request();
