@@ -387,7 +387,7 @@
                 <a href="assets/resume.pdf">Résumé (PDF)</a>
                 <span class="copy">© 2026 Adin Schmidt</span>
             </div>
-            <p class="credit">Night lights from <a href="https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/" rel="noopener">NASA Black Marble 2016</a>. Other Earth textures by <a href="https://www.solarsystemscope.com/textures/" rel="noopener">Solar System Scope</a>, licensed <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener">CC BY 4.0</a>.</p>
+            <p class="credit">Star map adapted from <a href="https://svs.gsfc.nasa.gov/4851/" rel="noopener">NASA Scientific Visualization Studio, Ernie Wright</a>. Night lights from <a href="https://science.nasa.gov/earth/earth-observatory/earth-at-night/maps/" rel="noopener">NASA Black Marble 2016</a>. Other Earth textures by <a href="https://www.solarsystemscope.com/textures/" rel="noopener">Solar System Scope</a>, licensed <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener">CC BY 4.0</a>.</p>
         </footer>
     </div>
 
@@ -407,7 +407,7 @@
             // the air around it is ray marched with Rayleigh and Mie single
             // scattering, so the limb colours, the twilight on the ground,
             // and the glare all follow from where the sun is. The camera
-            // hovers over one spot and scroll turns the sky, as Earth's spin
+            // hovers over one spot as time turns the sky, as Earth's spin
             // would, so the sun and the stars rise together. Distances are in
             // Earth radii.
             // Surface colour, clouds, and the ocean mask come from textures
@@ -427,8 +427,12 @@
                 uniform vec3 uSun;
                 uniform mat3 uSkyFrame;
                 uniform float uSkyTurn;
-                uniform float uExposure;
-                uniform float uStars;
+                uniform float uMeter;
+                uniform sampler2D uHistory;
+                uniform sampler2D uCatalog;
+                uniform sampler2D uBright;
+                uniform float uStrayLight;
+                uniform float uBurst;
                 uniform mat3 uEarth;
                 uniform sampler2D uDay;
                 uniform sampler2D uClouds;
@@ -522,6 +526,13 @@
                     return (uv - uCrop.xy) / uCrop.zw;
                 }
 
+                // A broad coastal transition lets the same cloud bank drift inland.
+                float lowCloudCoverage(vec3 point) {
+                    vec2 uv = earthUV(normalize(point));
+                    float coast = ${explicitLod ? 'texture2DLodEXT(uOcean, uv, 5.5).r' : 'texture2D(uOcean, uv, 4.0).r'};
+                    return mix(0.24, 1.0, smoothstep(0.0, 0.56, coast));
+                }
+
                 float cloudDensity(vec2 uv, float level) {
                     ${explicitLod ? 'return texture2DLodEXT(uCumulus, uv, level).r;' : 'return texture2D(uCumulus, uv, 1.35).r;'}
                 }
@@ -531,34 +542,9 @@
                     return smoothstep(0.055, 0.56, density) * uTextures;
                 }
 
-                // Longitude wraps at the seam. Shorter rows near the poles
-                // keep the angular density roughly uniform.
-                vec3 starLayer(vec2 sky, float size, float chance, bool bright) {
-                    float cell = size * 2.0 * uScale * uTanHalf / uRes.y;
-                    float row = floor(sky.y / cell);
-                    float count = max(1.0, floor(2.0 * PI * cos((row + 0.5) * cell) / cell));
-                    vec2 grid = vec2(fract(sky.x / (2.0 * PI)) * count, sky.y / cell);
-                    vec2 id = floor(grid) + (bright ? 132.5 : 0.0);
-                    float seed = hash(id);
-                    if (seed > chance + 0.025) return vec3(0.0);
-                    float weight = 1.0 - smoothstep(chance - 0.025, chance + 0.025, seed);
-                    vec2 offset = vec2(hash(id + 1.7), hash(id + 9.2)) - 0.5;
-                    vec2 delta = (fract(grid) - 0.5 - offset * (bright ? 0.50 : 0.62)) * size;
-                    float power = pow(hash(id + 4.1), 3.0);
-                    float r2 = dot(delta, delta);
-                    float radius = bright ? 0.75 + 0.56 * power : 0.51 + 0.22 * power;
-                    float intensity = exp(-r2 / (radius * radius));
-                    if (bright) {
-                        intensity += 0.17 * exp(-r2 / 8.0);
-                        vec2 d = abs(delta);
-                        intensity += 1.1 * power * exp(-min(d.x,d.y) * 3.0 - max(d.x,d.y) * 0.43);
-                    }
-                    vec3 tint = mix(vec3(0.60, 0.77, 1.0), vec3(1.0, 0.80, 0.60), hash(id + 2.3));
-                    return tint * intensity * weight * (bright ? 0.58 + 0.8 * power : 0.15 + 0.6 * power);
-                }
-
                 void main() {
                     vec2 frag = gl_FragCoord.xy;
+                    if (uMeter > 0.5) frag = frag * uRes / 64.0 + vec2(0.0, uShift);
                     // uRes is the view the camera is framed for and uShift is
                     // how far the canvas runs past its bottom edge, so a taller
                     // canvas shows more ground instead of moving the planet
@@ -684,6 +670,9 @@
                         trans = exp(-extinction(depth));
                     }
 
+                    const float solar = 4.0;
+                    // Preserve the faint glow where only the upper atmosphere is lit.
+                    col *= mix(1.0, solar, smoothstep(-0.08, 0.18, ndl));
                     if (ground) {
                         float daylight = smoothstep(0.0, 0.07, ndl);
                         float haze = daylight * smoothstep(0.0, 0.22, -dot(n, rd));
@@ -691,9 +680,10 @@
                         col *= (1.0 - mix(0.82, 0.26, highSun) * hazeShadow) * (1.0 - 0.35 * haze);
                         float foreground = daylight * smoothstep(0.03, 0.32, -dot(n, rd));
                         float water = foreground * ocean * uTextures;
-                        float longShadow = water * lowSun * cover;
+                        float shadowStrength = foreground * uTextures * lowCloudCoverage(mix(n, shadowPoint, LOW_CLOUD_HEIGHT));
+                        float longShadow = shadowStrength * lowSun * cover;
                         float overhead = water * highSun;
-                        float underCloud = smoothstep(0.53, 0.88, shortShadow) * overhead;
+                        float underCloud = smoothstep(0.53, 0.88, shortShadow) * shadowStrength * highSun;
                         col *= 1.0 - foreground * lowSun * 0.45;
                         col *= 1.0 - 0.24 * overhead - 0.30 * underCloud;
                         vec3 albedo = mix(vec3(0.045, 0.07, 0.1), pow(dayTex, vec3(2.2)) * 0.8, uTextures);
@@ -712,7 +702,7 @@
                         float a = max(ndl, 0.0) / (0.111 * sqrt(max(1.0 - ndl * ndl, 1e-6)));
                         float shadow = a < 1.6 ? (3.535 * a + 2.181 * a * a) / (1.0 + 2.276 * a + 2.577 * a * a) : 1.0;
                         float glint = pow(max(dot(n, halfway), 0.0), 160.0);
-                        col *= 1.0 - longShadow * (0.24 + 0.53 * sqrt(glint));
+                        col *= 1.0 - longShadow * (0.24 + 0.53 * ocean * sqrt(glint));
                         lit *= 1.0 - 0.53 * longShadow - 0.46 * underCloud;
                         lit += vec3(1.0, 0.78, 0.43) * glint * 10.0 * fresnel * shadow * ocean * (1.0 - longShadow);
                         lit *= sunGround * (1.0 - mix(0.97, 0.52, highSun) * shade);
@@ -722,12 +712,13 @@
                         vec3 sunCloud = sunlightAt(cloudPoint);
                         vec3 cloudLit = vec3(0.9) * sunCloud * max(dot(cloudPoint / radius, uSun) + 0.056, 0.0) / 1.056;
 
-                        float lowCloud = smoothstep(0.57, 0.94, puffs) * water;
+                        float lowCloud = smoothstep(0.57, 0.94, puffs) * foreground * uTextures * lowCloudCoverage(lowPoint);
                         lit = mix(lit, cloudLit * mix(0.38, 0.10 + 0.16 * puffs, highSun), lowCloud);
                         cloudLit *= 1.0 - 0.52 * highSun * (1.0 - detail);
                         vec3 surface = mix(lit, cloudLit, cloud) * SUN / PI;
                         // Skylight keeps the twilight side from going flat black
                         surface += mix(albedo, vec3(0.9), cloud) * SUN * 0.012 * vec3(0.4, 0.6, 1.0) * smoothstep(-0.1, 0.25, ndl);
+                        surface *= solar;
                         // Keep the unlit sea and cloud banks just visible at night.
                         float night = 1.0 - smoothstep(-0.1, 0.1, ndl);
                         surface += vec3(0.00035, 0.00065, 0.0029) * (1.0 + cloud + 0.6 * (1.0 - ocean)) * night;
@@ -746,7 +737,7 @@
                         if (b < 0.0) {
                             vec3 tangentPoint = ro - rd * b;
                             float tangent = length(tangentPoint) - RE;
-                            col += vec3(0.1, 0.45, 0.2) * 0.006 * uStars
+                            col += vec3(0.1, 0.45, 0.2) * 0.006 * uDark
                                 * exp(-pow((tangent - 0.0149) / 0.0006, 2.0));
 
                             // Aurora from a strong storm, like May 2024's, which
@@ -770,20 +761,31 @@
                     float away = length(cross(rd, uSun));
                     float px = 2.0 * uTanHalf / uRes.y;
                     if (!ground && dot(rd, uSun) > 0.0) {
-                        col += trans * SUN * 40.0 * smoothstep(SUN_RADIUS + px, SUN_RADIUS - px, away);
+                        col += solar * trans * vec3(0.94, 0.98, 1.0) * SUN * 40.0 * smoothstep(SUN_RADIUS + px, SUN_RADIUS - px, away);
                     }
 
                     // Camera glare from whatever part of the sun is visible
                     vec3 sunSeen = sunlightAt(ro);
                     float glare = 0.00005 / (away * away + 0.00005) + exp(-away * 6.0) * 0.004;
-                    col += sunSeen * glare * vec3(1.0, 0.93, 0.84) * (dot(rd, uSun) > 0.0 ? 1.0 : 0.0);
+                    col += solar * sunSeen * glare * vec3(0.91, 0.96, 1.0) * (dot(rd, uSun) > 0.0 ? 1.0 : 0.0);
 
                     // Project the flare onto the camera plane so it stays horizontal.
                     float altitude = uSun.y + sqrt(1.0 - RE * RE / dot(ro, ro));
-                    float crest = smoothstep(-0.024, 0.006, altitude) * (1.0 - smoothstep(0.008, 0.105, altitude));
-                    if (crest > 0.0 && dot(rd, uSun) > 0.0) {
+                    float crest = smoothstep(-SUN_RADIUS * 0.94, SUN_RADIUS * 0.94, altitude) * (1.0 - smoothstep(0.008, 0.105, altitude));
+                    if ((crest > 0.0 || uBurst > 0.0) && dot(rd, uSun) > 0.0) {
                         vec2 center = vec2(dot(uSun, uCamRight), dot(uSun, uCamUp)) / max(0.01, dot(uSun, uCamForward));
                         vec2 delta = p * 2.0 * uTanHalf - center;
+                        // While the disc is occulted, the bright sliver sits at the limb.
+                        if (uBurst > 0.0) {
+                            vec2 bearing = normalize(uSun.xz) * RE / length(ro);
+                            vec3 limb = vec3(bearing.x, uSun.y - altitude, bearing.y);
+                            vec2 source = vec2(dot(limb, uCamRight), dot(limb, uCamUp)) / dot(limb, uCamForward);
+                            vec2 d = p * 2.0 * uTanHalf - source;
+                            float r = length(d);
+                            float bloom = 13.0 * exp(-r * 80.0) + 1.25 * exp(-r * 21.0);
+                            float line = exp(-abs(d.x) * 3.6) * (exp(-abs(d.y) * 780.0) + 0.23 * exp(-abs(d.y) * 120.0));
+                            col += uBurst * (vec3(0.95, 0.98, 1.0) * bloom + vec3(0.065, 0.45, 1.0) * 5.0 * line);
+                        }
                         float x = abs(delta.x), y = abs(delta.y);
                         float streak = exp(-x * 3.8 - y * 880.0) + 0.19 * exp(-x * 4.3 - y * 145.0)
                                      + 0.047 * exp(-x * 6.0 - abs(y - 0.006) * 680.0);
@@ -794,28 +796,66 @@
                         float ghosts = 0.015 * exp(-abs(ghost1 - 0.026) * 260.0)
                                      + 0.005 * (1.0 - smoothstep(0.024, 0.033, ghost1))
                                      + 0.007 * exp(-abs(ghost2 - 0.049) * 120.0);
-                        float visible = smoothstep(-0.007, 0.005, altitude);
-                        col += crest * (vec3(1.0, 0.53, 0.26) * 0.14 * exp(-away * 16.0)
-                            + visible * (vec3(0.09, 0.39, 1.0) * (1.3 * streak + ghosts)
-                            + vec3(0.38, 0.67, 1.0) * core * 0.55));
+                        col += 3.0 * crest * (
+                              vec3(0.80, 0.89, 1.0) * 0.105 * exp(-away * 16.0)
+                            + vec3(0.09, 0.39, 1.0) * (1.3 * streak + ghosts)
+                            + vec3(0.38, 0.67, 1.0) * core * 0.55);
                     }
-                    col = pow(filmic(col * uExposure), vec3(1.0 / 2.2));
-
-                    if (!ground && uStars > 0.0) {
+                    if (uMeter > 0.5) {
+                        float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+                        float light = sqrt(clamp(lum, 0.0, 4.0));
+                        gl_FragColor = vec4(min(light * 8.0, 1.0), max(light - 0.125, 0.0) / 1.875, 0.0, 1.0);
+                        return;
+                    }
+                    vec3 reading = texture2D(uHistory, vec2(0.5)).rgb;
+                    float gain = exp2(dot(reading.rg, vec2(1.0, 1.0 / 255.0)) * 8.0 - 6.0);
+                    if (!ground && uStrayLight < 1.0) {
                         vec3 s = rd * uSkyFrame;
-                        vec2 sky = vec2(atan(s.y, s.x) - uSkyTurn, asin(clamp(s.z, -1.0, 1.0)));
-                        vec3 dir = vec3(cos(sky.x) * cos(sky.y), sin(sky.x) * cos(sky.y), s.z);
-                        float plane = dot(dir, normalize(vec3(-0.248, 0.60, -0.80)));
-                        float band = exp(-plane * plane * 57.0);
-                        float dust = cloudDensity(dir.yz * 0.68, 2.0);
-                        float wisps = cloudDensity(dir.yz * 2.24, 1.2);
-                        float cluster = band * smoothstep(0.18, 0.79, 0.7 * dust + 0.3 * wisps);
-                        vec3 stars = starLayer(sky, 5.0, .04 + .255 * cluster, false)
-                                   + starLayer(sky, 30.0, .087 + 0.035 * cluster, true);
-                        stars += vec3(0.55, 0.69, 1.0) * cluster * .159;
-                        col += stars * trans * uStars;
-                    }
+                        float lon = atan(s.y, s.x) - uSkyTurn;
+                        vec2 sky = vec2(lon, asin(clamp(s.z, -1.0, 1.0)));
+                        vec3 dir = vec3(cos(lon) * cos(sky.y), sin(lon) * cos(sky.y), s.z);
+                        vec3 ray = vec3(dir.x, 0.454 * dir.z - 0.891 * dir.y, 0.891 * dir.z + 0.454 * dir.y);
+                        float tilt = -0.51;
+                        float dec = ray.z * cos(tilt) + ray.x * sin(tilt);
+                        float ra = atan(ray.y, ray.x*cos(tilt)-ray.z*sin(tilt));
+                        vec2 uvMap = vec2(0.81 + ra/(2.0*PI), acos(clamp(dec,-1.0,1.0))/PI);
+                        vec3 tex = texture2D(uCatalog,uvMap,-0.4).rgb;
+                        vec3 stars = pow(tex, vec3(1.04)) * 1.06;
+                        // Reconstruct bright sources in screen pixels so zoom never enlarges a baked disc.
+                        vec2 grid = vec2(1024.0,512.0);
+                        vec2 pos = uvMap * grid;
+                        vec2 origin = floor(pos - 0.5);
+                        vec2 scale = vec2(sqrt(max(0.0,1.0-dec*dec)),1.0)
+                            * (PI / grid.y) * uRes.y / (2.0 * uTanHalf * uScale);
+                        for (int j=0; j<2; j++) for (int i=0; i<2; i++) {
+                            vec2 cell = origin + vec2(float(i),float(j));
+                            vec4 point = texture2D(uBright,(cell+0.5)/grid);
+                            if (point.b > 0.0) {
+                                vec2 offset = cell + point.rg - pos;
+                                vec2 dist = offset * scale;
+                                float r2 = dot(dist,dist);
+                                float core = exp(-r2 / (0.28 + 0.46 * point.b));
+                                float halo = 0.115 * exp(-r2 / 4.2);
+                                vec3 tint = mix(vec3(1.0,0.69,0.42),vec3(1.0),min(1.0,2.0*point.a));
+                                tint = mix(tint,vec3(0.47,0.70,1.0),max(0.0,2.0*point.a-1.0));
+                                stars += tint * point.b * (core + halo) * (1.0-smoothstep(0.36,0.5,length(offset)));
+                            }
+                        }
 
+                        // Undo the tone curve so sky and foreground share the same exposure.
+                        vec3 v = pow(min(stars, vec3(0.945)), vec3(2.2));
+                        vec3 b = 0.03 - 0.59 * v;
+                        vec3 a = 2.51 - 2.43 * v;
+                        vec3 signal = (sqrt(b*b + 0.56*a*v) - b) / (4.0*a) * trans;
+                        // Bright sources survive a higher contrast floor than diffuse starlight.
+                        float peak = max(signal.r, max(signal.g, signal.b)) * gain;
+                        float background = dot(col, vec3(0.2126, 0.7152, 0.0722));
+                        float scatter = max(reading.b, uStrayLight);
+                        float veil = 10.0 * pow(scatter, 4.0) * (1.0 + 16.0 * exp(-away * 5.5));
+                        float noise = 0.0014 + 0.045 * background + veil + 0.016 * max(0.0, 1.0 - gain);
+                        col += signal * smoothstep(-1.7, 2.5, log2(max(peak / noise, 0.0001)));
+                    }
+                    col = pow(filmic(col * gain), vec3(1.0 / 2.2));
                     col += (hash(frag * 0.731 + 0.5) - 0.5) / 255.0;
                     gl_FragColor = vec4(col, 1.0);
                 }
@@ -855,7 +895,7 @@
                 camPos: uniform('uCamPos'), camRight: uniform('uCamRight'), camUp: uniform('uCamUp'),
                 camForward: uniform('uCamForward'), tanHalf: uniform('uTanHalf'),
                 sun: uniform('uSun'), skyFrame: uniform('uSkyFrame'), skyTurn: uniform('uSkyTurn'),
-                exposure: uniform('uExposure'), stars: uniform('uStars'),
+                burst: uniform('uBurst'), stray: uniform('uStrayLight'), meter: uniform('uMeter'),
                 earth: uniform('uEarth'), textures: uniform('uTextures'), crop: uniform('uCrop'), dark: uniform('uDark'),
             };
 
@@ -931,30 +971,32 @@
                 const far = sunHeight(sun, bearing, DIP);
                 const near = sunHeight(sun, bearing, Math.atan(TAN_HALF) - PITCH);
                 const dark = 1 - smoothstep(-0.4 * DEG, 2 * DEG, Math.max(far, near));
-                // Exposure follows the light in frame, but over a narrow range,
-                // like an HDR camera. It stays up until the sun lights the
-                // frame, and at sunrise until daylight reaches the near edge,
-                // since most of the ground is still night before then. It
-                // drops a little more as the ground comes into full daylight.
-                // At sunset the near ground is the last lit, so near is the
-                // brighter reading then.
-                const night = Math.max(dark, 1 - smoothstep(-6 * DEG, 4 * DEG, near));
-                const day = smoothstep(2 * DEG, 20 * DEG, near);
-                gl.uniform1f(u.exposure, (1.2 + night * 0.8) * (1 - 0.6 * day));
                 gl.uniform1f(u.dark, dark);
 
-                // The stars only give way while the sun itself is in frame
-                // and clear of the air. They fade back as it slides out past
-                // the edge of the screen (across and above are its distance
-                // from the centre, in half screen heights).
-                const clear = Math.asin(sun[1]) + DIP;
+                // Positive separation means the whole solar disc is hidden or outside the frustum.
                 const depth = dot(sun, forward);
-                const across = Math.abs(dot(sun, right) / (depth * TAN_HALF));
-                const above = Math.abs(dot(sun, up) / (depth * TAN_HALF));
-                const inFrame = depth > 0.05
-                    ? smoothstep(aspect + 0.25, aspect - 0.05, across) * smoothstep(1.25, 0.95, above)
-                    : 0;
-                gl.uniform1f(u.stars, 1 - smoothstep(-0.4 * DEG, 2 * DEG, clear) * inFrame);
+                const sx = dot(sun, right), vertical = dot(sun, up);
+                const halfWidth = aspect * TAN_HALF;
+                const bottom = TAN_HALF * (2 * canvas.height / viewHeight - 1);
+                const horizon = -DIP - Math.asin(sun[1]);
+                const edge = Math.max(
+                    (Math.abs(sx) - depth * halfWidth) / Math.hypot(1, halfWidth),
+                    (vertical - depth * TAN_HALF) / Math.hypot(1, TAN_HALF),
+                    (-vertical - depth * bottom) / Math.hypot(1, bottom), -depth);
+                const radius = 0.008;
+                // Direct glare starts at first contact. Compensate for the path's tilt
+                // so the sliver grows through the same response interval on narrow screens.
+                const firstLight = smoothstep(0, 0.135 * DEG * ct, radius - horizon);
+                const outside = Math.max(0, edge - radius - 2 * TAN_HALF / viewHeight);
+                strayLight = firstLight * 2 ** (-outside / (5 * DEG));
+                gl.uniform1f(u.stray, strayLight);
+
+                // The first exposed sliver blooms until the camera adjusts.
+                const elapsed = Math.max(0, (radius - horizon) / ct * DAY_MS / (2000 * Math.PI));
+                const attack = smoothstep(0, 0.045, elapsed);
+                const decay = Math.max(0, elapsed - 0.045);
+                const flash = 0.85 * Math.exp(-decay / 0.085) + 0.15 * Math.exp(-decay / 0.22);
+                gl.uniform1f(u.burst, outside === 0 ? attack * flash * (1 - smoothstep(0.5, 0.7, elapsed)) : 0);
             }
 
             // Place the camera over the Atlantic west of the Canaries,
@@ -985,6 +1027,7 @@
             gl.uniform4f(u.crop, 3677 / 8192, 856 / 4096, 512 / 8192, 1024 / 4096);
             gl.uniform1f(u.textures, 0);
 
+            const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
             const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic');
             function loadTexture(unit, name, src, format = gl.RGB, wrap = gl.CLAMP_TO_EDGE) {
                 const texture = gl.createTexture();
@@ -999,7 +1042,15 @@
                     image.onload = () => {
                         gl.activeTexture(gl.TEXTURE0 + unit);
                         gl.bindTexture(gl.TEXTURE_2D, texture);
-                        gl.texImage2D(gl.TEXTURE_2D, 0, format, format, gl.UNSIGNED_BYTE, image);
+                        // The sky map is wider than the texture limit on some phones.
+                        let source = image;
+                        if (image.width > maxTextureSize) {
+                            source = document.createElement('canvas');
+                            source.width = maxTextureSize;
+                            source.height = image.height * maxTextureSize / image.width;
+                            source.getContext('2d').drawImage(image, 0, 0, source.width, source.height);
+                        }
+                        gl.texImage2D(gl.TEXTURE_2D, 0, format, format, gl.UNSIGNED_BYTE, source);
                         gl.generateMipmap(gl.TEXTURE_2D);
                         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
                         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
@@ -1015,7 +1066,7 @@
                 });
             }
 
-            // Draw the sky while the surface textures load.
+            // The surface and star maps load independently.
             function loadEarth() {
                 Promise.all([
                     loadTexture(0, 'uDay', 'assets/earth-day.jpg'),
@@ -1025,20 +1076,17 @@
                     loadTexture(4, 'uCumulus', 'assets/cumulus.webp', gl.LUMINANCE, gl.REPEAT),
                 ]).then(() => {
                     gl.uniform1f(u.textures, 1);
+                    lastMeasure = -Infinity;
                     request();
                 }, (error) => console.warn('Earth textures unavailable.', error));
             }
 
-            // One day lasts about eight and a half minutes. The page opens in
-            // the dark about seven seconds before sunrise. Reduced motion holds
-            // a still frame just after sunrise instead. phase runs 0 to 1
-            // through the day, starting at DAWN.
+            // The orbit and camera run at one tenth speed. Reduced motion
+            // holds a single frame just after sunrise.
             const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
             const DAY_MS = 514000;
-            const DAWN = -5 * DEG;
-            const phase0 = reduced ? (6 * DEG - DAWN) / (2 * Math.PI) : 0;
-            const since = performance.now();
-            const phaseAt = (now) => reduced ? phase0 : (phase0 + (now - since) / DAY_MS) % 1;
+            const SPEED = 0.1;
+            let sceneTime = 0;
             let last = -Infinity;
             let dpr = 1;
             let frame = 0;
@@ -1062,6 +1110,115 @@
                 }
             }
 
+            // Meter a 64 by 64 view, average its light using mipmaps, and
+            // ping-pong the exposure between two pixels without a GPU readback.
+            gl.uniform1i(uniform('uHistory'), 7);
+            const adapt = gl.createProgram();
+            gl.attachShader(adapt, compile(gl.VERTEX_SHADER, vertex));
+            gl.attachShader(adapt, compile(gl.FRAGMENT_SHADER, `
+                precision highp float;
+                uniform sampler2D scene, history;
+                uniform float dt, stray;
+                void main() {
+                    vec2 light = texture2D(scene, gl_FragCoord.xy).rg;
+                    float mean = dot(light, vec2(0.125, 1.875));
+                    float target = log2(min(2.0, 0.065 / max(mean, 0.001)));
+                    vec3 previous = texture2D(history, vec2(0.5)).rgb;
+                    float old = dot(previous.rg, vec2(1.0, 1.0 / 255.0)) * 8.0 - 6.0;
+                    float ev = mix(old, target, 1.0 - exp(-dt / (target < old ? 0.38 : 1.65)));
+                    // Pack exposure into red and green, reserving blue for residual glare.
+                    float v = (ev + 6.0) / 8.0;
+                    float glare = max(stray, previous.b * exp(-dt / 2.0));
+                    gl_FragColor = vec4(floor(v * 255.0) / 255.0, fract(v * 255.0), glare, 1.0);
+                }`));
+            gl.bindAttribLocation(adapt, aPos, 'aPos');
+            gl.linkProgram(adapt);
+            if (!gl.getProgramParameter(adapt, gl.LINK_STATUS)) {
+                console.warn(gl.getProgramInfoLog(adapt));
+                canvas.hidden = true;
+                return;
+            }
+            gl.useProgram(adapt);
+            let strayLight = 0;
+            const stray = gl.getUniformLocation(adapt, 'stray');
+            const delta = gl.getUniformLocation(adapt, 'dt');
+            gl.uniform1i(gl.getUniformLocation(adapt, 'scene'), 6);
+            gl.uniform1i(gl.getUniformLocation(adapt, 'history'), 7);
+            gl.useProgram(program);
+
+            function target(size) {
+                const tex = gl.createTexture();
+                const fb = gl.createFramebuffer();
+                gl.activeTexture(gl.TEXTURE6);
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, size === 1 ? gl.NEAREST : gl.LINEAR_MIPMAP_LINEAR);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+                gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+                return { tex, fb };
+            }
+            const sample = target(64);
+            let current = target(1), next = target(1);
+            let lastMeasure = -Infinity;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+            // The metering pass borrows unit 6 while the sky shader is inactive.
+            const brightTex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, brightTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 512, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.uniform1i(uniform('uBright'), 6);
+            gl.activeTexture(gl.TEXTURE7);
+            gl.bindTexture(gl.TEXTURE_2D, current.tex);
+
+            async function loadBrightStars() {
+                const response = await fetch('assets/bright-stars.bin');
+                if (!response.ok) throw new Error(response.statusText);
+                const packed = new Uint8Array(await response.arrayBuffer());
+                // Each occupied cell stores a 24-bit index followed by its
+                // subpixel x and y, brightness, and colour temperature.
+                const grid = new Uint8Array(1024 * 512 * 4);
+                for (let i = 0; i < packed.length; i += 7) {
+                    const cell = packed[i] * 65536 + packed[i + 1] * 256 + packed[i + 2];
+                    grid.set(packed.subarray(i + 3, i + 7), cell * 4);
+                }
+                gl.activeTexture(gl.TEXTURE6);
+                gl.bindTexture(gl.TEXTURE_2D, brightTex);
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, 512, gl.RGBA, gl.UNSIGNED_BYTE, grid);
+                request();
+            }
+
+            function measure(now) {
+                gl.disable(gl.DITHER);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, sample.fb);
+                gl.viewport(0, 0, 64, 64);
+                gl.uniform1f(u.meter, 1);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                gl.uniform1f(u.meter, 0);
+
+                gl.bindFramebuffer(gl.FRAMEBUFFER, next.fb);
+                gl.activeTexture(gl.TEXTURE6);
+                gl.bindTexture(gl.TEXTURE_2D, sample.tex);
+                gl.generateMipmap(gl.TEXTURE_2D);
+                gl.viewport(0, 0, 1, 1);
+                gl.useProgram(adapt);
+                gl.uniform1f(stray, strayLight);
+                gl.uniform1f(delta, Number.isFinite(lastMeasure) ? (now - lastMeasure) / 1000 : 60);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+                gl.useProgram(program);
+                gl.bindTexture(gl.TEXTURE_2D, brightTex);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.activeTexture(gl.TEXTURE7);
+                gl.bindTexture(gl.TEXTURE_2D, next.tex);
+                [current, next] = [next, current];
+                gl.viewport(0, 0, canvas.width, canvas.height);
+                gl.enable(gl.DITHER);
+                lastMeasure = now;
+            }
+
             function draw(now) {
                 frame = 0;
                 if (!reduced) {
@@ -1069,6 +1226,7 @@
                     // Cap at 60 fps so 120 Hz screens don't double the cost
                     if (now - last < 1000 / 61) return;
                 }
+                if (!reduced && Number.isFinite(last)) sceneTime += Math.min(now - last, 250) * SPEED;
                 last = now;
                 gl.uniform2f(u.res, canvas.width, viewHeight);
                 gl.uniform1f(u.shift, canvas.height - viewHeight);
@@ -1078,7 +1236,8 @@
                 gl.uniform3fv(u.camUp, up);
                 gl.uniform3fv(u.camForward, forward);
                 gl.uniform1f(u.tanHalf, TAN_HALF);
-                setSky(DAWN + 2 * Math.PI * phaseAt(now));
+                setSky(reduced ? 6 * DEG : -5 * DEG + 2 * Math.PI * ((sceneTime % DAY_MS) / DAY_MS));
+                if (sceneTime - lastMeasure >= 80) measure(sceneTime);
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
             }
 
@@ -1089,7 +1248,10 @@
             resize();
             request();
             loadEarth();
-            window.addEventListener('resize', () => { resize(); last = -Infinity; request(); });
+            loadBrightStars().catch(error => console.warn('Bright stars unavailable.', error));
+            loadTexture(5, 'uCatalog', 'assets/sky.webp', gl.RGB, gl.REPEAT)
+                .then(request, error => console.warn('Star map unavailable.', error));
+            window.addEventListener('resize', () => { resize(); last = lastMeasure = -Infinity; request(); });
         })();
     </script>
 </body>
